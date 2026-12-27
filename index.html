@@ -46,8 +46,34 @@ let hardwareZoom = false, digital = 1, recorder;
 const viewers = new Map();
 $('codeIn').value = location.hash.slice(1);
 
+// ===== RELAY (TURN) SETTINGS: paste your Metered details below =====
+const TURN_USERNAME = 'PASTE_USERNAME_HERE';
+const TURN_PASSWORD = 'PASTE_PASSWORD_HERE';
+// ===================================================================
+const peerOptions = { config: { iceServers: [
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  { urls: [
+      'turn:global.relay.metered.ca:80',
+      'turn:global.relay.metered.ca:80?transport=tcp',
+      'turn:global.relay.metered.ca:443',
+      'turns:global.relay.metered.ca:443?transport=tcp'
+    ],
+    username: TURN_USERNAME, credential: TURN_PASSWORD }
+] } };
+
+function watchIce(call) {
+  const pc = call.peerConnection;
+  if (!pc) return;
+  pc.addEventListener('iceconnectionstatechange', () => {
+    if (pc.iceConnectionState === 'failed')
+      say('Video blocked by the network. Check the relay username and password.');
+  });
+}
+
 function watchPeer() {
-  peer.on('error', e => say('Error: ' + e.type));
+  peer.on('error', e => say(e.type === 'peer-unavailable'
+    ? 'Camera not found. Check the code, and keep the camera page open on the phone.'
+    : 'Error: ' + e.type));
   peer.on('disconnected', () => setTimeout(() => {
     if (!peer.destroyed) peer.reconnect();
   }, 2000));
@@ -89,12 +115,14 @@ $('startCam').onclick = async () => {
   });
   const code = [...crypto.getRandomValues(new Uint8Array(8))]
     .map(b => b.toString(16).padStart(2, '0')).join('');
-  peer = new Peer('cam-' + code);
+  peer = new Peer('cam-' + code, peerOptions);
   watchPeer();
   peer.on('open', () => { $('code').textContent = code; showCount(); });
   peer.on('connection', c => {
     c.on('open', () => {
-      viewers.set(c, peer.call(c.peer, stream));
+      const call = peer.call(c.peer, stream);
+      watchIce(call);
+      viewers.set(c, call);
       c.send(getCaps());
       showCount();
     });
@@ -143,7 +171,7 @@ $('startView').onclick = () => {
   if (id === 'cam-') return say('Enter the camera code');
   say('Connecting…');
   peer?.destroy();
-  peer = new Peer();
+  peer = new Peer(peerOptions);
   watchPeer();
   peer.on('call', call => {
     if (call.peer !== id) return call.close();
@@ -154,9 +182,11 @@ $('startView').onclick = () => {
       say('Connected');
     });
     call.answer();
+    watchIce(call);
   });
   peer.on('open', () => {
     conn = peer.connect(id, { reliable: true });
+    conn.on('open', () => say('Camera found. Starting video…'));
     conn.on('data', m => { if (m.type === 'caps') setCaps(m); });
     conn.on('close', () => say('Camera disconnected'));
   });
