@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>My Remote Camera</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+body{margin:0;padding:16px;background:#111;color:#eee;font:16px system-ui;text-align:center}
+button,input{font-size:16px;padding:12px;margin:5px;border:0;border-radius:10px}
+button{background:#2f6fed;color:#fff}
+#box{overflow:hidden;background:#000;border-radius:12px;margin:12px 0}
+video{width:100%;max-height:65vh;display:block}
+#zoom{width:70%}
+#code{font-size:22px;font-weight:bold;user-select:all}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h2>My Remote Camera</h2>
+<div id="home">
+  <button id="startCam">Use this phone as camera</button>
+  <p>or view a camera:</p>
+  <input id="codeIn" placeholder="Camera code" autocapitalize="none" autocomplete="off">
+  <button id="startView">Connect</button>
+</div>
+<p id="status"></p>
+<p id="code"></p>
+<div id="box" hidden><video id="v" autoplay playsinline muted></video></div>
+<button id="stop" hidden>Stop camera</button>
+<div id="controls" hidden>
+  <div>Zoom <input id="zoom" type="range" min="1" max="5" step="0.1" value="1">
+  <span id="zVal">1x</span></div>
+  <button id="shot">Screenshot</button>
+  <button id="rec">Record</button>
+  <button id="flip">Flip camera</button>
+  <button id="torch" hidden>Flashlight</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v');
+const say = t => $('status').textContent = t;
+let peer, conn, stream, facing = 'environment';
+let hardwareZoom = false, digital = 1, recorder;
+const viewers = new Map();
+$('codeIn').value = location.hash.slice(1);
+
+function watchPeer() {
+  peer.on('error', e => say('Error: ' + e.type));
+  peer.on('disconnected', () => setTimeout(() => {
+    if (!peer.destroyed) peer.reconnect();
+  }, 2000));
+}
+
+// ---------- CAMERA PHONE ----------
+const openCam = () => navigator.mediaDevices.getUserMedia({
+  audio: false,
+  video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } }
+});
+
+async function keepAwake() {
+  try { await navigator.wakeLock.request('screen'); } catch {}
+}
+
+function getCaps() {
+  const t = stream.getVideoTracks()[0];
+  const c = t.getCapabilities ? t.getCapabilities() : {};
+  const s = t.getSettings();
+  return {
+    type: 'caps',
+    zoom: c.zoom ? { min: c.zoom.min, max: c.zoom.max,
+      step: c.zoom.step || 0.1, value: s.zoom || c.zoom.min } : null,
+    torch: !!c.torch
+  };
+}
+
+const showCount = () => say('🔴 Camera is on. Viewers: ' + viewers.size);
+
+$('startCam').onclick = async () => {
+  try { stream = await openCam(); }
+  catch (e) { return say('Camera failed: ' + e.message); }
+  $('home').hidden = true;
+  $('box').hidden = $('stop').hidden = false;
+  v.srcObject = stream;
+  keepAwake();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) keepAwake();
+  });
+  const code = [...crypto.getRandomValues(new Uint8Array(8))]
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+  peer = new Peer('cam-' + code);
+  watchPeer();
+  peer.on('open', () => { $('code').textContent = code; showCount(); });
+  peer.on('connection', c => {
+    c.on('open', () => {
+      viewers.set(c, peer.call(c.peer, stream));
+      c.send(getCaps());
+      showCount();
+    });
+    c.on('close', () => {
+      viewers.get(c)?.close();
+      viewers.delete(c);
+      showCount();
+    });
+    c.on('data', command);
+  });
+};
+
+async function command(m) {
+  const track = stream.getVideoTracks()[0];
+  try {
+    if (m.type === 'zoom')
+      await track.applyConstraints({ advanced: [{ zoom: m.value }] });
+    if (m.type === 'torch')
+      await track.applyConstraints({ advanced: [{ torch: m.on }] });
+    if (m.type === 'flip') {
+      track.stop();
+      facing = facing === 'environment' ? 'user' : 'environment';
+      stream = await openCam();
+      v.srcObject = stream;
+      for (const call of viewers.values()) {
+        const sender = call.peerConnection.getSenders()
+          .find(s => s.track?.kind === 'video');
+        await sender?.replaceTrack(stream.getVideoTracks()[0]);
+      }
+      setTimeout(() => {
+        for (const c of viewers.keys()) c.send(getCaps());
+      }, 500);
+    }
+  } catch (e) { say('Command failed: ' + e.message); }
+}
+
+$('stop').onclick = () => {
+  stream.getTracks().forEach(t => t.stop());
+  peer.destroy();
+  location.reload();
+};
+
+// ---------- VIEWER ----------
+$('startView').onclick = () => {
+  const id = 'cam-' + $('codeIn').value.trim().toLowerCase();
+  if (id === 'cam-') return say('Enter the camera code');
+  say('Connecting…');
+  peer?.destroy();
+  peer = new Peer();
+  watchPeer();
+  peer.on('call', call => {
+    if (call.peer !== id) return call.close();
+    call.on('stream', s => {
+      v.srcObject = s;
+      $('home').hidden = true;
+      $('box').hidden = $('controls').hidden = false;
+      say('Connected');
+    });
+    call.answer();
+  });
+  peer.on('open', () => {
+    conn = peer.connect(id, { reliable: true });
+    conn.on('data', m => { if (m.type === 'caps') setCaps(m); });
+    conn.on('close', () => say('Camera disconnected'));
+  });
+};
+
+let torchOn = false;
+function setCaps(m) {
+  hardwareZoom = !!m.zoom;
+  const z = m.zoom || { min: 1, max: 5, step: 0.1, value: 1 };
+  const r = $('zoom');
+  r.min = z.min; r.max = z.max; r.step = z.step; r.value = z.value;
+  $('zVal').textContent = (+z.value).toFixed(1) + 'x';
+  digital = 1;
+  v.style.transform = '';
+  torchOn = false;
+  $('torch').hidden = !m.torch;
+}
+
+$('zoom').oninput = e => {
+  const value = +e.target.value;
+  $('zVal').textContent = value.toFixed(1) + 'x';
+  if (hardwareZoom) conn.send({ type: 'zoom', value });
+  else { digital = value; v.style.transform = `scale(${value})`; }
+};
+$('flip').onclick = () => conn.send({ type: 'flip' });
+$('torch').onclick = () => conn.send({ type: 'torch', on: torchOn = !torchOn });
+
+function save(blob, ext) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'camera-' + Date.now() + '.' + ext;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+$('shot').onclick = () => {
+  if (!v.videoWidth) return;
+  const w = v.videoWidth / digital, h = v.videoHeight / digital;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(v, (v.videoWidth - w) / 2,
+    (v.videoHeight - h) / 2, w, h, 0, 0, c.width, c.height);
+  c.toBlob(b => save(b, 'png'));
+};
+
+$('rec').onclick = () => {
+  if (recorder?.state === 'recording') return recorder.stop();
+  const parts = [];
+  recorder = new MediaRecorder(v.srcObject);
+  recorder.ondataavailable = e => parts.push(e.data);
+  recorder.onstop = () => {
+    $('rec').textContent = 'Record';
+    save(new Blob(parts, { type: recorder.mimeType }),
+      recorder.mimeType.includes('mp4') ? 'mp4' : 'webm');
+  };
+  recorder.start(1000);
+  $('rec').textContent = 'Stop recording';
+};
+</script>
+</body>
+</html>
